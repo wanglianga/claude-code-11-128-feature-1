@@ -2,10 +2,12 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ContactRecord, EmitterSettings, Level, UndeterminedInfo } from '../physics/types'
 import { isSegmentEntity } from '../physics/types'
 import type { Vec2 } from '../physics/geometry'
+import type { TraceLeg } from '../physics/trace'
 import type { Selection, ViewModel } from '../render/draw'
 import { computeLayout, drawScene, screenToDesk } from '../render/draw'
 import type { EditMode } from '../state/useLab'
-import { hitTest, segmentDistance } from '../state/edits'
+import { hitTest, segmentDistance, type PortalPatch } from '../state/edits'
+import { findPortalDoor } from '../state/edits'
 import { useAnimationTick } from '../runtime/useAnimationTick'
 
 export interface ShotView {
@@ -19,7 +21,7 @@ export interface ShotView {
 interface TableCanvasProps {
   level: Level
   shot: ShotView | null
-  trace: Vec2[]
+  traceLegs: TraceLeg[]
   selection: Selection
   editMode: EditMode
   showGrid: boolean
@@ -32,6 +34,10 @@ interface TableCanvasProps {
   onMoveExit: (center: Vec2, radius?: number) => void
   onCreateSegment: (a: Vec2, b: Vec2) => void
   onCreateDisc: (center: Vec2, radius: number) => void
+  onCreatePortalPair: (a: Vec2, b: Vec2) => void
+  onUpdatePortalDoor: (doorId: string, patch: PortalPatch) => void
+  onMovePortalDoor: (doorId: string, dx: number, dy: number) => void
+  onResizePortalDoor: (doorId: string, p: Vec2, which: 'plus' | 'minus') => void
   onAdvanceFrames: (deltaMs: number) => void
   running: boolean
 }
@@ -44,15 +50,18 @@ type DragState =
   | { kind: 'emitter-angle' }
   | { kind: 'exit-move' }
   | { kind: 'exit-radius' }
+  | { kind: 'portal-move'; id: string; lastDesk: Vec2 }
+  | { kind: 'portal-endpoint'; id: string; which: 'plus' | 'minus' }
   | { kind: 'new-segment'; start: Vec2; current: Vec2 }
   | { kind: 'new-disc'; start: Vec2; current: Vec2 }
+  | { kind: 'new-portal'; start: Vec2; current: Vec2 }
   | null
 
 export function TableCanvas(props: TableCanvasProps) {
   const {
     level,
     shot,
-    trace,
+    traceLegs,
     selection,
     editMode,
     showGrid,
@@ -65,6 +74,10 @@ export function TableCanvas(props: TableCanvasProps) {
     onMoveExit,
     onCreateSegment,
     onCreateDisc,
+    onCreatePortalPair,
+    onUpdatePortalDoor,
+    onMovePortalDoor,
+    onResizePortalDoor,
     onAdvanceFrames,
     running,
   } = props
@@ -76,6 +89,29 @@ export function TableCanvas(props: TableCanvasProps) {
   dragRef.current = drag
   const [cursor, setCursor] = useState<Vec2 | null>(null)
   const [hoverId, setHoverId] = useState<string | null>(null)
+  // Redraw once the bundled CJK webfont is available so canvas Chinese labels
+  // do not stay as fallback/tofu glyphs in environments without system CJK fonts.
+  const [fontsReady, setFontsReady] = useState(false)
+  useEffect(() => {
+    let alive = true
+    const fonts = typeof document !== 'undefined' ? document.fonts : undefined
+    if (!fonts) {
+      setFontsReady(true)
+      return
+    }
+    const sample = '传送门循环入口出口门对事件日志'
+    void fonts.load(`600 12px "Noto Sans SC Variable"`, sample).catch(() => undefined)
+    void fonts.ready.then(() => {
+      if (alive) setFontsReady(true)
+    })
+    const t = window.setTimeout(() => {
+      if (alive) setFontsReady(true)
+    }, 2500)
+    return () => {
+      alive = false
+      window.clearTimeout(t)
+    }
+  }, [])
 
   useAnimationTick(onAdvanceFrames, running)
 
@@ -123,17 +159,17 @@ export function TableCanvas(props: TableCanvasProps) {
             stalePreview: Boolean(frozenMismatch),
           }
         : null,
-      trace,
+      traceLegs,
       selection,
       hoverId,
       showGrid,
       showHandles: editMode !== 'select' || selection.type !== 'none',
     }
     drawScene(ctx, layout, view)
-    if (drag && (drag.kind === 'new-segment' || drag.kind === 'new-disc')) {
+    if (drag && (drag.kind === 'new-segment' || drag.kind === 'new-disc' || drag.kind === 'new-portal')) {
       drawDraft(ctx, layout, drag)
     }
-  }, [level, shot, trace, selection, showGrid, hoverId, drag, editMode, layout, size.width, size.height, frozenMismatch, cursor])
+  }, [level, shot, traceLegs, selection, showGrid, hoverId, drag, editMode, layout, size.width, size.height, frozenMismatch, cursor, fontsReady])
 
   const pointerDesk = (e: React.PointerEvent<HTMLCanvasElement>): Vec2 => {
     const rect = e.currentTarget.getBoundingClientRect()
@@ -152,6 +188,10 @@ export function TableCanvas(props: TableCanvasProps) {
     }
     if (editMode === 'add-disc') {
       setDrag({ kind: 'new-disc', start: desk, current: desk })
+      return
+    }
+    if (editMode === 'add-portal') {
+      setDrag({ kind: 'new-portal', start: desk, current: desk })
       return
     }
     if (editMode === 'place-emitter') {
@@ -192,6 +232,16 @@ export function TableCanvas(props: TableCanvasProps) {
         setDrag({ kind: 'obstacle-move', id: hit.id!, lastDesk: desk })
         return
       }
+      case 'portal-endpoint':
+        onSelection({ type: 'portal', id: hit.id })
+        setDrag({ kind: 'portal-endpoint', id: hit.id!, which: hit.which ?? 'plus' })
+        return
+      case 'portal-body':
+      case 'portal-center': {
+        onSelection({ type: 'portal', id: hit.id })
+        setDrag({ kind: 'portal-move', id: hit.id!, lastDesk: desk })
+        return
+      }
       case 'emitter':
         onSelection({ type: 'emitter' })
         setDrag({ kind: 'emitter-move' })
@@ -219,9 +269,10 @@ export function TableCanvas(props: TableCanvasProps) {
     setCursor(desk)
     const current = dragRef.current
     if (!current) {
-      // Hover feedback for obstacles.
+      // Hover feedback for obstacles and portal doors.
       const hit = hitTest(level, desk, handleR, selection)
-      const id = hit.type === 'segment-body' || hit.type === 'disc-center' || hit.type === 'endpoint-a' || hit.type === 'endpoint-b' || hit.type === 'disc-radius' ? hit.id ?? null : null
+      const hoverTypes = ['segment-body', 'disc-center', 'endpoint-a', 'endpoint-b', 'disc-radius', 'portal-body', 'portal-center', 'portal-endpoint']
+      const id = hoverTypes.includes(hit.type) ? hit.id ?? null : null
       setHoverId(id)
       return
     }
@@ -251,6 +302,18 @@ export function TableCanvas(props: TableCanvasProps) {
         }
         return
       }
+      case 'portal-move': {
+        const dx = desk.x - current.lastDesk.x
+        const dy = desk.y - current.lastDesk.y
+        if (Math.abs(dx) > 0.01 || Math.abs(dy) > 0.01) {
+          onMovePortalDoor(current.id, dx, dy)
+          setDrag({ ...current, lastDesk: desk })
+        }
+        return
+      }
+      case 'portal-endpoint':
+        onResizePortalDoor(current.id, desk, current.which)
+        return
       case 'emitter-move': {
         onSetEmitter({
           x: clampDesk(desk.x, level.table.width),
@@ -276,6 +339,7 @@ export function TableCanvas(props: TableCanvasProps) {
       }
       case 'new-segment':
       case 'new-disc':
+      case 'new-portal':
         setDrag({ ...current, current: desk })
         return
     }
@@ -294,7 +358,14 @@ export function TableCanvas(props: TableCanvasProps) {
       } else if (current.kind === 'new-disc') {
         const r = Math.hypot(current.current.x - current.start.x, current.current.y - current.start.y)
         onCreateDisc({ x: current.start.x, y: current.start.y }, Math.max(3, r))
-      } else if (current.kind === 'obstacle-move') {
+      } else if (current.kind === 'new-portal') {
+        if (Math.hypot(current.current.x - current.start.x, current.current.y - current.start.y) > 10) {
+          onCreatePortalPair(
+            { x: current.start.x, y: current.start.y },
+            { x: current.current.x, y: current.current.y },
+          )
+        }
+      } else if (current.kind === 'obstacle-move' || current.kind === 'portal-move') {
         // Distinguish a click from a drag: keep selection stable either way.
         void e
       }
@@ -312,8 +383,8 @@ export function TableCanvas(props: TableCanvasProps) {
     const rect = e.currentTarget.getBoundingClientRect()
     const desk = screenToDesk(e.clientX - rect.left, e.clientY - rect.top, layout)
     const hit = hitTest(level, desk, handleR, selection)
-    if (hit.type === 'segment-body' && hit.id) {
-      onSelection({ type: 'segment', id: hit.id })
+    if ((hit.type === 'segment-body' || hit.type === 'portal-body') && hit.id) {
+      onSelection({ type: hit.type === 'portal-body' ? 'portal' : 'segment', id: hit.id })
     }
   }
 
@@ -335,6 +406,12 @@ export function TableCanvas(props: TableCanvasProps) {
         const delta = e.deltaY < 0 ? 1.06 : 1 / 1.06
         onUpdateObstacle(selection.id, { radius: Math.max(2, round1(obstacle.radius * delta)) })
       }
+    } else if (selection.type === 'portal' && selection.id) {
+      const found = findPortalDoor(level, selection.id)
+      if (found) {
+        const delta = e.deltaY < 0 ? 1.06 : 1 / 1.06
+        onUpdatePortalDoor(selection.id, { a: Math.max(4, round1(found.door.a * delta)) })
+      }
     } else if (selection.type === 'exit') {
       const delta = e.deltaY < 0 ? 1.06 : 1 / 1.06
       onMoveExit(level.table.exit.center, Math.max(4, round1(level.table.exit.radius * delta)))
@@ -345,7 +422,11 @@ export function TableCanvas(props: TableCanvasProps) {
   }
 
   const cursorStyle =
-    editMode === 'add-segment' || editMode === 'add-disc' || editMode === 'place-emitter' || editMode === 'place-exit'
+    editMode === 'add-segment' ||
+    editMode === 'add-disc' ||
+    editMode === 'add-portal' ||
+    editMode === 'place-emitter' ||
+    editMode === 'place-exit'
       ? 'crosshair'
       : drag
         ? 'grabbing'
@@ -394,19 +475,44 @@ export function TableCanvas(props: TableCanvasProps) {
 function drawDraft(
   ctx: CanvasRenderingContext2D,
   layout: ReturnType<typeof computeLayout>,
-  drag: { kind: 'new-segment' | 'new-disc'; start: Vec2; current: Vec2 },
+  drag: { kind: string; start: Vec2; current: Vec2 },
 ): void {
   const { scale, offsetX, offsetY, dpr } = layout
   ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * offsetX, dpr * offsetY)
   ctx.save()
-  ctx.strokeStyle = 'rgba(94,234,212,0.85)'
-  ctx.fillStyle = 'rgba(94,234,212,0.12)'
+  const isPortal = drag.kind === 'new-portal'
+  ctx.strokeStyle = isPortal ? 'rgba(232,121,249,0.9)' : 'rgba(94,234,212,0.85)'
+  ctx.fillStyle = isPortal ? 'rgba(232,121,249,0.12)' : 'rgba(94,234,212,0.12)'
   ctx.lineWidth = 2
-  if (drag.kind === 'new-segment') {
+  if (drag.kind === 'new-segment' || drag.kind === 'new-portal') {
     ctx.beginPath()
     ctx.moveTo(drag.start.x, drag.start.y)
     ctx.lineTo(drag.current.x, drag.current.y)
     ctx.stroke()
+    if (isPortal) {
+      // Preview the symmetric half-width/center frame and the +n arrow.
+      const dx = drag.current.x - drag.start.x
+      const dy = drag.current.y - drag.start.y
+      const len = Math.hypot(dx, dy) || 1
+      const ux = dx / len
+      const uy = dy / len
+      const cx = (drag.start.x + drag.current.x) / 2
+      const cy = (drag.start.y + drag.current.y) / 2
+      const a = len / 2
+      const nx = -uy
+      const ny = ux
+      ctx.setLineDash([4, 5])
+      ctx.beginPath()
+      ctx.moveTo(cx, cy)
+      ctx.lineTo(cx + nx * 28, cy + ny * 28)
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.fillStyle = 'rgba(232,121,249,0.9)'
+      ctx.font = '600 11px sans-serif'
+      ctx.textAlign = 'center'
+      ctx.fillText('+n', cx + nx * 40, cy + ny * 40)
+      void a
+    }
   } else {
     const r = Math.hypot(drag.current.x - drag.start.x, drag.current.y - drag.start.y)
     ctx.beginPath()
@@ -436,6 +542,8 @@ function editModeLabel(mode: EditMode): string {
       return '拖出新线段'
     case 'add-disc':
       return '拖出新圆盘'
+    case 'add-portal':
+      return '拖出传送门对（门 A）'
     case 'place-emitter':
       return '放置发射点'
     case 'place-exit':

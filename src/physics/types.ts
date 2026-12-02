@@ -1,6 +1,6 @@
 import type { Vec2 } from './geometry'
 
-export type EntityKind = 'wall' | 'segment' | 'disc' | 'exit'
+export type EntityKind = 'wall' | 'segment' | 'disc' | 'exit' | 'portal'
 
 /** A finite, solid line segment. Walls and user obstacles share this shape. */
 export interface SegmentEntity {
@@ -32,6 +32,39 @@ export function isDiscEntity(entity: AnyEntity): entity is DiscEntity {
   return entity.kind === 'disc' || entity.kind === 'exit'
 }
 
+/**
+ * One directed portal door.
+ *
+ * The door is the finite segment `center ± a·u`, where `u` is the unit
+ * tangent (the offset coordinate s) and `n` is the unit normal with
+ * `u ⟂ n`. A crossing triggers only when the marble moves from the **positive
+ * normal side** (`n·(p-center) > 0`) to the **negative side** through the
+ * **open interval** `|s| < a`. Hitting either endpoint is left to the
+ * parent task's undetermined policy; crossing from the back side never
+ * triggers.
+ */
+export interface PortalDoor {
+  id: string
+  pairId: string
+  /** 0 = first door of the pair, 1 = second door. */
+  slot: 0 | 1
+  name?: string
+  center: Vec2
+  /** Unit tangent; the entry hit is `center + s·u`. */
+  u: Vec2
+  /** Unit normal defining the directed trigger side. */
+  n: Vec2
+  /** Positive half-width; the two doors of a pair share the same value. */
+  a: number
+}
+
+/** A paired pair of directed doors sharing one half-width. */
+export interface PortalPair {
+  id: string
+  name: string
+  doors: [PortalDoor, PortalDoor]
+}
+
 export interface EmitterSettings {
   x: number
   y: number
@@ -44,6 +77,8 @@ export interface Table {
   height: number
   obstacles: Obstacle[]
   exit: { center: Vec2; radius: number }
+  /** Directed portal pairs (absent on documents created before this feature). */
+  portals?: PortalPair[]
 }
 
 export interface Level {
@@ -51,7 +86,7 @@ export interface Level {
   name: string
   version: number
   description: string
-  tag: 'direct' | 'bank' | 'dense'
+  tag: 'direct' | 'bank' | 'dense' | 'portal'
   table: Table
   emitter: EmitterSettings
 }
@@ -61,6 +96,28 @@ export interface Project {
   levelId: string
   levels: Level[]
   updatedAt: number
+}
+
+/** Full detail of one portal traversal, embedded in the unified log record. */
+export interface PortalTransit {
+  /** 0-based serial among portal traversals of this shot. */
+  portalIndex: number
+  pairId: string
+  pairName: string
+  entryDoorId: string
+  exitDoorId: string
+  entryLabel: string
+  exitLabel: string
+  /** Human door number, e.g. "循环门 · 门 A→门 B". */
+  doorNumber: string
+  /** Tangent offset at entry; the identical scalar is used at the exit. */
+  s: number
+  /** Shared half-width of the pair. */
+  halfWidth: number
+  entryPoint: Vec2
+  exitPoint: Vec2
+  /** Depth inside the current zero-time chain (0 = first transit at that instant). */
+  chainDepth: number
 }
 
 export interface ContactRecord {
@@ -81,6 +138,8 @@ export interface ContactRecord {
   exactTests: number
   /** Candidate entities visited by the broad phase. */
   broadPhaseCandidates: number
+  /** Present when this log row is a portal traversal. */
+  portal?: PortalTransit
 }
 
 export interface UndeterminedCandidate {
@@ -102,12 +161,27 @@ export interface UndeterminedInfo {
   windowSeconds: number
 }
 
-export type SimStatus = 'flying' | 'undetermined' | 'won' | 'contact-limit'
+export type SimStatus =
+  | 'flying'
+  | 'undetermined'
+  | 'won'
+  | 'contact-limit'
+  | 'portal-limit'
+  | 'portal-cycle'
+
+export interface PortalCycleInfo {
+  time: number
+  reason: string
+  /** Ordered door numbers in the detected repeating chain/loop. */
+  sequence: string[]
+}
 
 export interface SolverStats {
   exactTests: number
   broadPhaseCandidates: number
   events: number
+  /** Exact portal-door crossing solves performed. */
+  portalTests: number
 }
 
 export interface SimState {
@@ -126,8 +200,14 @@ export interface SimState {
   skipWindow: number
   /** True when the shot begins strictly inside the exit and wins at t = 0. */
   startedInExit: boolean
-  /** Set when the advance safety valve tripped. */
+  /** Set when the advance safety valve or a portal stop tripped. */
   limitReason: string | null
+  /** Total portal traversals recorded in this shot. */
+  portalTransits: number
+  /** The exit door whose zero-time re-cross is ignored after a teleport. */
+  skipPortalId: string | null
+  /** Set when a repeated portal state / infinite chain is detected. */
+  portalCycle: PortalCycleInfo | null
 }
 
 export type BroadPhase = 'scan' | 'bvh'
@@ -138,12 +218,15 @@ export interface EngineOptions {
   tickSeconds: number
   /** Safety valve, not part of the physical model. */
   maxContactsPerTick: number
+  /** Maximum portal traversals per run; reaching it stops with a budget verdict. */
+  maxPortalTransits: number
 }
 
 export const DEFAULT_ENGINE_OPTIONS: EngineOptions = {
   broadPhase: 'bvh',
   tickSeconds: 1 / 240,
   maxContactsPerTick: 1024,
+  maxPortalTransits: 12,
 }
 
 /** The contact time window from the task specification. */
@@ -160,6 +243,7 @@ export interface ShotSummary {
   time: number
   status: SimStatus
   contactCount: number
+  portalCount: number
   stats: SolverStats
 }
 
@@ -221,6 +305,16 @@ export function cloneTable(table: Table): Table {
         ? { ...o, a: { ...o.a }, b: { ...o.b } }
         : { ...o, center: { ...o.center } },
     ),
+    portals: (table.portals ?? []).map((p) => ({
+      id: p.id,
+      name: p.name,
+      doors: p.doors.map((d) => ({
+        ...d,
+        center: { ...d.center },
+        u: { ...d.u },
+        n: { ...d.n },
+      })) as [PortalDoor, PortalDoor],
+    })),
   }
 }
 
@@ -240,6 +334,13 @@ export function cloneSimState(state: SimState): SimState {
       normal: { ...c.normal },
       incoming: { ...c.incoming },
       outgoing: { ...c.outgoing },
+      portal: c.portal
+        ? {
+            ...c.portal,
+            entryPoint: { ...c.portal.entryPoint },
+            exitPoint: { ...c.portal.exitPoint },
+          }
+        : undefined,
     })),
     nextContactIndex: state.nextContactIndex,
     undetermined: state.undetermined
@@ -252,11 +353,21 @@ export function cloneSimState(state: SimState): SimState {
           })),
         }
       : null,
-    stats: { ...state.stats },
+    stats: {
+      exactTests: state.stats.exactTests,
+      broadPhaseCandidates: state.stats.broadPhaseCandidates,
+      events: state.stats.events,
+      portalTests: state.stats.portalTests ?? 0,
+    },
     skipEntityId: state.skipEntityId,
     skipAtTime: state.skipAtTime,
     skipWindow: state.skipWindow,
     startedInExit: state.startedInExit,
     limitReason: state.limitReason,
+    portalTransits: state.portalTransits ?? 0,
+    skipPortalId: state.skipPortalId ?? null,
+    portalCycle: state.portalCycle
+      ? { time: state.portalCycle.time, reason: state.portalCycle.reason, sequence: [...state.portalCycle.sequence] }
+      : null,
   }
 }

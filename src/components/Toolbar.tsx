@@ -23,7 +23,12 @@ interface ToolbarProps {
 
 export function Toolbar(props: ToolbarProps) {
   const { phase, hasSession, running, frozenVersion } = props
-  const ended = phase === 'won' || phase === 'undetermined' || phase === 'contact-limit'
+  const ended =
+    phase === 'won' ||
+    phase === 'undetermined' ||
+    phase === 'contact-limit' ||
+    phase === 'portal-limit' ||
+    phase === 'portal-cycle'
   return (
     <div className="toolbar">
       <button className="btn primary" onClick={props.onLaunch} title="使用当前发射设置开始一局">
@@ -84,7 +89,8 @@ export function Toolbar(props: ToolbarProps) {
 function phasePillClass(phase: string, hasSession: boolean): string {
   if (!hasSession) return 'cool'
   if (phase === 'won') return 'ok'
-  if (phase === 'undetermined' || phase === 'contact-limit') return 'warn'
+  if (phase === 'undetermined' || phase === 'contact-limit' || phase === 'portal-cycle') return 'warn'
+  if (phase === 'portal-limit') return 'warm'
   if (phase === 'paused') return 'warm'
   return 'cool'
 }
@@ -104,6 +110,10 @@ function phaseText(phase: string, hasSession: boolean): string {
       return '接触未定'
     case 'contact-limit':
       return '接触过多'
+    case 'portal-limit':
+      return '穿门预算停止'
+    case 'portal-cycle':
+      return '门链循环暂停'
     default:
       return '待发射'
   }

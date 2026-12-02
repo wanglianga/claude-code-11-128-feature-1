@@ -14,7 +14,15 @@ import { fromAngle, uid } from './geometry'
 import type { AdvanceResult, Engine } from './engine'
 import { advanceBy, createEngine, createInitialState, validateLaunch } from './engine'
 
-export type PlayPhase = 'ready' | 'playing' | 'paused' | 'won' | 'undetermined' | 'contact-limit'
+export type PlayPhase =
+  | 'ready'
+  | 'playing'
+  | 'paused'
+  | 'won'
+  | 'undetermined'
+  | 'contact-limit'
+  | 'portal-limit'
+  | 'portal-cycle'
 
 export interface ShotSession {
   levelId: string
@@ -157,7 +165,13 @@ export function restoreSession(save: SaveRecord, phase: PlayPhase): ShotSession 
  * therefore means one quantum per press — never more, never less.
  */
 export function stepSession(session: ShotSession): AdvanceResult {
-  if (session.phase === 'won' || session.phase === 'undetermined' || session.phase === 'contact-limit') {
+  if (
+    session.phase === 'won' ||
+    session.phase === 'undetermined' ||
+    session.phase === 'contact-limit' ||
+    session.phase === 'portal-limit' ||
+    session.phase === 'portal-cycle'
+  ) {
     return session.lastResult ?? { contact: null, undetermined: null }
   }
   const result = advanceBy(session.engine, session.engine.options.tickSeconds)
@@ -175,6 +189,10 @@ export function phaseFromState(state: SimState, current: PlayPhase): PlayPhase {
       return 'undetermined'
     case 'contact-limit':
       return 'contact-limit'
+    case 'portal-limit':
+      return 'portal-limit'
+    case 'portal-cycle':
+      return 'portal-cycle'
     default:
       return 'playing'
   }
@@ -190,6 +208,7 @@ export function summaryOf(session: ShotSession): ShotSummary {
     time: state.time,
     status: state.status,
     contactCount: state.contacts.length,
+    portalCount: state.portalTransits,
     stats: { ...state.stats },
   }
 }

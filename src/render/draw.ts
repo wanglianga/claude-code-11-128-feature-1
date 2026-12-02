@@ -1,9 +1,11 @@
-import type { ContactRecord, EmitterSettings, Table, UndeterminedInfo } from '../physics/types'
+import type { ContactRecord, EmitterSettings, PortalDoor, Table, UndeterminedInfo } from '../physics/types'
 import type { Vec2 } from '../physics/geometry'
 import { isSegmentEntity } from '../physics/types'
+import type { TraceLeg } from '../physics/trace'
+import { doorEndpoints } from '../physics/portals'
 
 export interface Selection {
-  type: 'segment' | 'disc' | 'exit' | 'emitter' | 'none'
+  type: 'segment' | 'disc' | 'exit' | 'emitter' | 'portal' | 'none'
   id?: string
 }
 
@@ -20,7 +22,8 @@ export interface ViewModel {
     undetermined: UndeterminedInfo | null
     stalePreview: boolean
   } | null
-  trace: Vec2[]
+  /** Ordered flight polylines and portal jump links built from the log. */
+  traceLegs: TraceLeg[]
   selection: Selection
   hoverId: string | null
   showGrid: boolean
@@ -44,6 +47,10 @@ const COLORS = {
   emitter: '#5eead4',
   trace: '#7dd3fc',
   traceOld: 'rgba(125,211,252,0.35)',
+  portal: '#e879f9',
+  portalSoft: 'rgba(232,121,249,0.55)',
+  portalJump: 'rgba(240,171,252,0.9)',
+  portalPalette: ['#e879f9', '#22d3ee', '#a3e635', '#fb923c'],
   marble: '#f8fafc',
   marbleGlow: 'rgba(248,250,252,0.35)',
   selection: '#f8fafc',
@@ -51,7 +58,22 @@ const COLORS = {
   contact: '#e2e8f0',
   tangent: '#facc15',
   undetermined: '#fb7185',
+  budget: '#fbbf24',
 }
+
+export function portalPairColor(table: Table, pairId: string): string {
+  const idx = (table.portals ?? []).findIndex((p) => p.id === pairId)
+  return COLORS.portalPalette[((idx % COLORS.portalPalette.length) + COLORS.portalPalette.length) % COLORS.portalPalette.length]
+}
+
+/**
+ * Canvas font stacks. The bundled @fontsource variable CJK family is named
+ * "Noto Sans SC Variable"; listing it first lets canvas render Chinese door
+ * labels even on systems without a CJK system font (headless containers).
+ */
+const SANS_FONT = '"Noto Sans SC Variable", "Noto Sans SC", ui-sans-serif, system-ui, sans-serif'
+const MONO_FONT =
+  'ui-monospace, SFMono-Regular, Menlo, Consolas, "Noto Sans SC Variable", "Noto Sans SC", monospace'
 
 export interface CanvasLayout {
   width: number
@@ -102,8 +124,8 @@ export function drawScene(
   if (view.showGrid) drawGrid(ctx, table)
   drawTableEdge(ctx, table)
 
-  // Trajectory behind the furniture.
-  drawTrace(ctx, view)
+  // Trajectory behind the furniture (flights + portal jump links).
+  drawTraceLegs(ctx, view.traceLegs)
 
   // Boundary walls + obstacles + exit.
   drawWalls(ctx, table)
@@ -114,6 +136,10 @@ export function drawScene(
     else drawDisc(ctx, obstacle, selected, hovered, view.showHandles)
   }
   drawExit(ctx, view, table)
+
+  // Directed portal pairs (above furniture so gates stay clickable/visible).
+  drawPortalLinks(ctx, table)
+  drawPortals(ctx, view)
 
   // Emitter.
   drawEmitter(ctx, view.emitter, view.selection.type === 'emitter', view.showHandles, view.editMode)
@@ -270,7 +296,7 @@ function drawExit(ctx: CanvasRenderingContext2D, view: ViewModel, table: Table):
     ctx.stroke()
   }
   ctx.fillStyle = 'rgba(226,216,255,0.9)'
-  ctx.font = '600 12px "Noto Sans SC", ui-sans-serif, system-ui, sans-serif'
+  ctx.font = `600 12px ${SANS_FONT}`
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
   ctx.fillText('EXIT', center.x, center.y)
@@ -320,7 +346,7 @@ function drawEmitter(
     if (editMode) {
       drawHandle(ctx, { x: p.x + dir.x * 90, y: p.y + dir.y * 90 }, '#a7f3d0', 5)
       ctx.fillStyle = 'rgba(94,234,212,0.9)'
-      ctx.font = '500 11px ui-monospace, Menlo, monospace'
+      ctx.font = `500 11px ${MONO_FONT}`
       ctx.textAlign = 'left'
       ctx.fillText(`${emitter.angleDeg.toFixed(0)}° · v=${emitter.speed}`, p.x + 14, p.y - 14)
     }
@@ -347,21 +373,195 @@ function drawHandle(
   ctx.restore()
 }
 
-function drawTrace(ctx: CanvasRenderingContext2D, view: ViewModel): void {
-  if (view.trace.length < 2) return
+// ----- portals -------------------------------------------------------------
+
+/** Faint curved linkage between the two doors of each pair (pair identity). */
+function drawPortalLinks(ctx: CanvasRenderingContext2D, table: Table): void {
+  const pairs = table.portals ?? []
+  ctx.save()
+  pairs.forEach((pair, idx) => {
+    const color = COLORS.portalPalette[idx % COLORS.portalPalette.length]
+    const [d0, d1] = pair.doors
+    const mid = { x: (d0.center.x + d1.center.x) / 2, y: (d0.center.y + d1.center.y) / 2 }
+    const dx = d1.center.x - d0.center.x
+    const dy = d1.center.y - d0.center.y
+    const len = Math.hypot(dx, dy) || 1
+    // Perpendicular bow, alternating side per pair.
+    const bow = (idx % 2 === 0 ? 1 : -1) * Math.min(60, len * 0.18)
+    const ctrl = { x: mid.x + (-dy / len) * bow, y: mid.y + (dx / len) * bow }
+    ctx.strokeStyle = color
+    ctx.globalAlpha = 0.22
+    ctx.lineWidth = 1.5
+    ctx.setLineDash([3, 9])
+    ctx.beginPath()
+    ctx.moveTo(d0.center.x, d0.center.y)
+    ctx.quadraticCurveTo(ctrl.x, ctrl.y, d1.center.x, d1.center.y)
+    ctx.stroke()
+    ctx.setLineDash([])
+    ctx.globalAlpha = 0.85
+    ctx.fillStyle = color
+    ctx.font = `600 11px ${SANS_FONT}`
+    ctx.textAlign = 'center'
+    ctx.textBaseline = 'middle'
+    const label = pair.name || `门对 ${idx + 1}`
+    ctx.fillText(label, ctrl.x, ctrl.y)
+  })
+  ctx.restore()
+}
+
+function drawPortals(ctx: CanvasRenderingContext2D, view: ViewModel): void {
+  const table = view.table
+  const pairs = table.portals ?? []
+  pairs.forEach((pair) => {
+    const color = portalPairColor(table, pair.id)
+    for (const door of pair.doors) {
+      const selected = view.selection.type === 'portal' && view.selection.id === door.id
+      const hovered = view.hoverId === door.id
+      drawPortalDoor(ctx, door, color, selected, hovered, view.showHandles)
+    }
+  })
+}
+
+function drawPortalDoor(
+  ctx: CanvasRenderingContext2D,
+  door: PortalDoor,
+  color: string,
+  selected: boolean,
+  hovered: boolean,
+  handles: boolean,
+): void {
+  const ep = doorEndpoints(door)
+  ctx.save()
+  // Positive-normal side tint (the side from which a legal crossing starts).
+  const nTip = { x: door.center.x + door.n.x * 30, y: door.center.y + door.n.y * 30 }
+  ctx.strokeStyle = color
+  ctx.globalAlpha = selected ? 0.5 : hovered ? 0.4 : 0.28
+  ctx.lineWidth = 1.5
+  ctx.setLineDash([4, 5])
+  ctx.beginPath()
+  ctx.moveTo(door.center.x, door.center.y)
+  ctx.lineTo(nTip.x, nTip.y)
+  ctx.stroke()
+  ctx.setLineDash([])
+  ctx.globalAlpha = 1
+
+  // The directed gate segment itself.
+  ctx.strokeStyle = selected ? COLORS.selection : hovered ? '#f5d0fe' : color
+  ctx.lineWidth = selected ? 7 : 5
+  ctx.shadowColor = color
+  ctx.shadowBlur = selected ? 16 : 8
+  ctx.lineCap = 'round'
+  ctx.beginPath()
+  ctx.moveTo(ep.a.x, ep.a.y)
+  ctx.lineTo(ep.b.x, ep.b.y)
+  ctx.stroke()
+  ctx.shadowBlur = 0
+
+  // Endpoint caps.
+  for (const p of [ep.a, ep.b]) {
+    ctx.fillStyle = selected ? COLORS.selection : color
+    ctx.beginPath()
+    ctx.arc(p.x, p.y, 4.5, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.strokeStyle = 'rgba(10,15,30,0.85)'
+    ctx.lineWidth = 1.2
+    ctx.stroke()
+  }
+
+  // Tangent direction chevron at the +u end (s increases along u).
+  const arrowBase = { x: ep.b.x - door.u.x * 12, y: ep.b.y - door.u.y * 12 }
+  const arrowTip = { x: ep.b.x + door.u.x * 12, y: ep.b.y + door.u.y * 12 }
+  ctx.strokeStyle = 'rgba(10,15,30,0.9)'
+  ctx.lineWidth = 2.5
+  ctx.beginPath()
+  ctx.moveTo(arrowBase.x, arrowBase.y)
+  ctx.lineTo(arrowTip.x, arrowTip.y)
+  ctx.stroke()
+  drawArrowHead(ctx, arrowTip, door.u, 7, 'rgba(10,15,30,0.9)')
+
+  // +n label at the normal arrow tip.
+  ctx.fillStyle = color
+  ctx.font = `700 10px ${MONO_FONT}`
+  ctx.textAlign = 'center'
+  ctx.textBaseline = 'middle'
+  ctx.fillText('+n', nTip.x + door.n.x * 10, nTip.y + door.n.y * 10)
+
+  // Door label on the negative-normal side.
+  const labelPos = { x: door.center.x - door.n.x * 16, y: door.center.y - door.n.y * 16 }
+  ctx.font = `600 12px ${SANS_FONT}`
+  ctx.fillStyle = selected ? '#ffffff' : color
+  ctx.fillText(door.name ?? (door.slot === 0 ? '门 A' : '门 B'), labelPos.x, labelPos.y)
+
+  if (handles && selected) {
+    drawHandle(ctx, ep.a, COLORS.selection)
+    drawHandle(ctx, ep.b, COLORS.selection)
+    drawHandle(ctx, door.center, COLORS.selection, 6)
+  }
+  ctx.restore()
+}
+
+function drawArrowHead(
+  ctx: CanvasRenderingContext2D,
+  tip: Vec2,
+  dir: Vec2,
+  size: number,
+  color: string,
+): void {
+  const l = Math.hypot(dir.x, dir.y) || 1
+  const ux = dir.x / l
+  const uy = dir.y / l
+  const px = -uy
+  const py = ux
+  ctx.save()
+  ctx.fillStyle = color
+  ctx.beginPath()
+  ctx.moveTo(tip.x + ux * size * 0.4, tip.y + uy * size * 0.4)
+  ctx.lineTo(tip.x - ux * size + px * size * 0.6, tip.y - uy * size + py * size * 0.6)
+  ctx.lineTo(tip.x - ux * size - px * size * 0.6, tip.y - uy * size - py * size * 0.6)
+  ctx.closePath()
+  ctx.fill()
+  ctx.restore()
+}
+
+// ----- trace ---------------------------------------------------------------
+
+function drawTraceLegs(ctx: CanvasRenderingContext2D, legs: TraceLeg[]): void {
+  if (legs.length === 0) return
   ctx.save()
   ctx.lineCap = 'round'
-  for (let i = 0; i < view.trace.length - 1; i += 1) {
-    const a = view.trace[i]
-    const b = view.trace[i + 1]
-    const t = (i + 1) / (view.trace.length - 1)
-    ctx.strokeStyle = COLORS.traceOld
-    ctx.globalAlpha = 0.25 + 0.6 * t
-    ctx.lineWidth = 2
-    ctx.beginPath()
-    ctx.moveTo(a.x, a.y)
-    ctx.lineTo(b.x, b.y)
-    ctx.stroke()
+  ctx.lineJoin = 'round'
+  for (const leg of legs) {
+    if (leg.kind === 'flight') {
+      const pts = leg.points
+      for (let i = 0; i < pts.length - 1; i += 1) {
+        const a = pts[i]
+        const b = pts[i + 1]
+        const t = (i + 1) / Math.max(1, pts.length - 1)
+        ctx.strokeStyle = COLORS.trace
+        ctx.globalAlpha = 0.28 + 0.5 * t
+        ctx.lineWidth = 2
+        ctx.beginPath()
+        ctx.moveTo(a.x, a.y)
+        ctx.lineTo(b.x, b.y)
+        ctx.stroke()
+      }
+    } else {
+      // Portal jump: a distinct dashed fuchsia link with an arrow at the exit.
+      ctx.globalAlpha = 0.95
+      ctx.strokeStyle = COLORS.portalJump
+      ctx.lineWidth = 2.4
+      ctx.shadowColor = COLORS.portalSoft
+      ctx.shadowBlur = 8
+      ctx.setLineDash([8, 7])
+      ctx.beginPath()
+      ctx.moveTo(leg.from.x, leg.from.y)
+      ctx.lineTo(leg.to.x, leg.to.y)
+      ctx.stroke()
+      ctx.setLineDash([])
+      ctx.shadowBlur = 0
+      const d = { x: leg.to.x - leg.from.x, y: leg.to.y - leg.from.y }
+      drawArrowHead(ctx, leg.to, d, 9, COLORS.portalJump)
+    }
   }
   ctx.globalAlpha = 1
   ctx.restore()
@@ -370,6 +570,10 @@ function drawTrace(ctx: CanvasRenderingContext2D, view: ViewModel): void {
 function drawContacts(ctx: CanvasRenderingContext2D, contacts: ContactRecord[]): void {
   ctx.save()
   for (const c of contacts) {
+    if (c.entityKind === 'portal' && c.portal) {
+      drawPortalContact(ctx, c)
+      continue
+    }
     const isExit = c.success
     const isTangent = c.tangent
     const color = isExit ? COLORS.exit : isTangent ? COLORS.tangent : COLORS.contact
@@ -382,7 +586,7 @@ function drawContacts(ctx: CanvasRenderingContext2D, contacts: ContactRecord[]):
     ctx.stroke()
     // Contact index
     ctx.fillStyle = 'rgba(226,232,240,0.75)'
-    ctx.font = '500 10px ui-monospace, Menlo, monospace'
+    ctx.font = `500 10px ${MONO_FONT}`
     ctx.textAlign = 'left'
     ctx.textBaseline = 'bottom'
     ctx.fillText(`#${c.index}`, c.point.x + 7, c.point.y - 5)
@@ -404,6 +608,46 @@ function drawContacts(ctx: CanvasRenderingContext2D, contacts: ContactRecord[]):
   ctx.restore()
 }
 
+function drawPortalContact(ctx: CanvasRenderingContext2D, c: ContactRecord): void {
+  const p = c.portal!
+  const color = COLORS.portal
+  // Entry marker (on the entry door).
+  ctx.fillStyle = color
+  ctx.beginPath()
+  ctx.arc(c.point.x, c.point.y, 5.5, 0, Math.PI * 2)
+  ctx.fill()
+  ctx.strokeStyle = 'rgba(10,15,30,0.9)'
+  ctx.lineWidth = 1.4
+  ctx.stroke()
+  // Exit marker (on the paired door at the same s).
+  ctx.strokeStyle = color
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.arc(p.exitPoint.x, p.exitPoint.y, 7, 0, Math.PI * 2)
+  ctx.stroke()
+  ctx.fillStyle = 'rgba(232,121,249,0.35)'
+  ctx.beginPath()
+  ctx.arc(p.exitPoint.x, p.exitPoint.y, 4, 0, Math.PI * 2)
+  ctx.fill()
+  // Serial + unified log index at the entry.
+  ctx.fillStyle = 'rgba(250,232,255,0.95)'
+  ctx.font = `700 10px ${MONO_FONT}`
+  ctx.textAlign = 'left'
+  ctx.textBaseline = 'bottom'
+  ctx.fillText(`门${p.portalIndex + 1} #${c.index}`, c.point.x + 8, c.point.y - 6)
+  // Outgoing direction arrow at the exit (the transformed velocity).
+  const dir = normalizeVec(c.outgoing)
+  const len = 28
+  ctx.strokeStyle = COLORS.portalJump
+  ctx.globalAlpha = 0.95
+  ctx.lineWidth = 2
+  ctx.beginPath()
+  ctx.moveTo(p.exitPoint.x, p.exitPoint.y)
+  ctx.lineTo(p.exitPoint.x + dir.x * len, p.exitPoint.y + dir.y * len)
+  ctx.stroke()
+  ctx.globalAlpha = 1
+}
+
 function drawMarble(
   ctx: CanvasRenderingContext2D,
   pos: Vec2,
@@ -411,7 +655,12 @@ function drawMarble(
   status: string,
 ): void {
   ctx.save()
-  const color = status === 'undetermined' ? COLORS.undetermined : COLORS.marble
+  const color =
+    status === 'undetermined' || status === 'portal-cycle'
+      ? COLORS.undetermined
+      : status === 'portal-limit' || status === 'contact-limit'
+        ? COLORS.budget
+        : COLORS.marble
   ctx.shadowColor = status === 'won' ? 'rgba(167,139,250,0.8)' : COLORS.marbleGlow
   ctx.shadowBlur = 16
   ctx.fillStyle = color
@@ -453,7 +702,7 @@ function drawUndetermined(
     ctx.arc(candidate.point.x, candidate.point.y, 11, 0, Math.PI * 2)
     ctx.stroke()
     ctx.fillStyle = 'rgba(251,113,133,0.9)'
-    ctx.font = '500 10px ui-monospace, Menlo, monospace'
+    ctx.font = `500 10px ${MONO_FONT}`
     ctx.textAlign = 'left'
     ctx.fillText(candidate.entityName, candidate.point.x + 14, candidate.point.y - 6)
     ctx.fillText(`t+${candidate.time.toExponential(2)}`, candidate.point.x + 14, candidate.point.y + 7)

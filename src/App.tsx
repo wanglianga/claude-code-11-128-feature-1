@@ -7,11 +7,25 @@ import { Sidebar } from './components/Sidebar'
 export function App() {
   const lab = useLab()
 
-  // Keyboard shortcuts for the primary playback actions.
+  // Keyboard shortcuts for the primary playback actions and edit history.
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) return
+      const typing =
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      const mod = e.ctrlKey || e.metaKey
+      if (mod && (e.key === 'z' || e.key === 'Z')) {
+        e.preventDefault()
+        if (e.shiftKey) lab.redo()
+        else lab.undo()
+        return
+      }
+      if (mod && (e.key === 'y' || e.key === 'Y')) {
+        e.preventDefault()
+        lab.redo()
+        return
+      }
+      if (typing) return
       if (e.key === ' ') {
         e.preventDefault()
         if (!lab.hasSession) lab.launch()
@@ -46,7 +60,6 @@ export function App() {
     [lab.snapshot],
   )
 
-
   return (
     <div className="app">
       <header className="header">
@@ -54,7 +67,7 @@ export function App() {
           <div className="brand-mark" aria-hidden />
           <div>
             <h1>Marble Lab</h1>
-            <p>质点弹珠 · 关卡编辑与试玩台</p>
+            <p>质点弹珠 · 传送门循环 · 关卡编辑与试玩台</p>
           </div>
         </div>
         <div className="level-tabs">
@@ -112,7 +125,7 @@ export function App() {
           <TableCanvas
             level={lab.activeLevel}
             shot={shot}
-            trace={lab.tracePoints}
+            traceLegs={lab.traceLegs}
             selection={lab.selection}
             editMode={lab.editMode}
             showGrid={lab.showGrid}
@@ -126,6 +139,10 @@ export function App() {
             onMoveExit={lab.moveExit}
             onCreateSegment={lab.createSegment}
             onCreateDisc={lab.createDisc}
+            onCreatePortalPair={lab.createPortalPair}
+            onUpdatePortalDoor={lab.updatePortalDoorDraft}
+            onMovePortalDoor={lab.movePortalDoor}
+            onResizePortalDoor={lab.resizePortalDoor}
             onAdvanceFrames={lab.advanceFrames}
           />
           {lab.sessionError && lab.sessionError.length > 0 && (
@@ -134,6 +151,18 @@ export function App() {
               {lab.sessionError.map((err) => (
                 <div key={err}>· {err}</div>
               ))}
+            </div>
+          )}
+          {lab.phase === 'portal-limit' && lab.snapshot?.limitReason && (
+            <div className="reason portal-banner budget">
+              <b>穿门预算停止：</b>
+              <span>{lab.snapshot.limitReason}</span>
+            </div>
+          )}
+          {lab.phase === 'portal-cycle' && lab.portalCycle && (
+            <div className="reason portal-banner cycle">
+              <b>重复门状态，已暂停：</b>
+              <span>{lab.portalCycle.reason}</span>
             </div>
           )}
         </div>
@@ -146,6 +175,7 @@ export function App() {
           tickSeconds={lab.tickSeconds}
           broadPhase={lab.broadPhase}
           speed={lab.speed}
+          portalBudget={lab.portalBudget}
           saves={lab.saves}
           comparison={lab.comparison}
           phase={lab.phase}
@@ -154,6 +184,10 @@ export function App() {
           stepCount={lab.stepCount}
           engineStats={lab.engineStats}
           undetermined={lab.undetermined}
+          portalCycle={lab.portalCycle}
+          portalTransits={lab.portalTransits}
+          canUndo={lab.canUndo}
+          canRedo={lab.canRedo}
           onRename={lab.renameActive}
           onDescription={lab.setDescription}
           onSetEmitter={lab.setEmitterDraft}
@@ -165,6 +199,7 @@ export function App() {
           onSetBroadPhase={lab.setBroadPhase}
           onSetSpeed={lab.setSpeed}
           onSetTick={lab.setTickSeconds}
+          onSetPortalBudget={lab.setPortalBudget}
           onCompare={lab.runComparison}
           onSave={lab.saveShot}
           onRestore={lab.restoreSave}
@@ -172,6 +207,13 @@ export function App() {
           onDuplicate={lab.duplicateLevel}
           onDeleteLevel={() => lab.deleteLevel(lab.activeId)}
           onAddLevel={lab.addLevel}
+          onUndo={lab.undo}
+          onRedo={lab.redo}
+          onSelect={lab.setSelection}
+          onUpdatePortalDoor={lab.updatePortalDoorDraft}
+          onFlipPortalDoor={lab.flipPortalDoor}
+          onRenamePortalPair={lab.renamePortalPair}
+          onDeletePortalPair={lab.deletePortalPair}
           onToast={lab.showToast}
         />
       </main>

@@ -91,6 +91,50 @@ export const DIRECT_LEVEL_ID = 'level-direct'
 export const BANK_LEVEL_ID = 'level-bank'
 export const DENSE_LEVEL_ID = 'level-dense'
 export const EMPTY_LEVEL_ID = 'level-empty'
+export const PORTAL_LOOP_LEVEL_ID = 'level-portal-loop'
+
+/**
+ * 4) Portal loop. A directed pair uses the task's canonical frames:
+ *    door A u=(1,0), n=(0,1) (horizontal gate, trigger from below upward);
+ *    door B u=(0,1), n=(-1,0) (vertical gate, exit leaves to the left).
+ *    The canonical map turns v=(0,-700) at A into (-700,0) at B. Three 45°
+ *    plates form a closed return chain (left → down → left → up back to A);
+ *    a decorative disc sits off the route. The run is bounded by the
+ *    per-shot portal budget and stops with an explicit budget verdict.
+ */
+const portalLoopTable: Table = {
+  width: 960,
+  height: 600,
+  exit: { center: { x: 906, y: 92 }, radius: 20 },
+  obstacles: [
+    // R1: left-moving flight from B hits (600,300), 135° plate -> down.
+    { id: 'pl-r1', kind: 'segment', name: '循环斜板一', a: { x: 650.9, y: 249.1 }, b: { x: 549.1, y: 350.9 } },
+    // R2: downward flight hits (600,480), 135° plate -> left.
+    { id: 'pl-r2', kind: 'segment', name: '循环斜板二', a: { x: 650.9, y: 429.1 }, b: { x: 549.1, y: 530.9 } },
+    // R3: leftward flight hits (190,480), a 47° plate routes it back to A
+    // with a small offset (the slight asymmetry keeps the loop non-repeating,
+    // so the per-run portal budget is the binding stop for the seed).
+    { id: 'pl-r3', kind: 'segment', name: '循环斜板三', a: { x: 140.9, y: 427.3 }, b: { x: 239.1, y: 532.7 } },
+    { id: 'pl-d1', kind: 'disc', name: '循环挡盘', center: { x: 880, y: 480 }, radius: 24 },
+  ],
+  portals: [
+    {
+      id: 'pl-pair',
+      name: '循环门对',
+      doors: [
+        { id: 'pl-door-a', pairId: 'pl-pair', slot: 0, name: '入口门 A', center: { x: 190, y: 300 }, u: { x: 1, y: 0 }, n: { x: 0, y: 1 }, a: 55 },
+        { id: 'pl-door-b', pairId: 'pl-pair', slot: 1, name: '出口门 B', center: { x: 770, y: 300 }, u: { x: 0, y: 1 }, n: { x: -1, y: 0 }, a: 55 },
+      ],
+    },
+  ],
+}
+
+const portalLoopEmitter: EmitterSettings = {
+  x: 190,
+  y: 400,
+  angleDeg: 270,
+  speed: 700,
+}
 
 export function createSeedLevels(): Level[] {
   return [
@@ -123,6 +167,16 @@ export function createSeedLevels(): Level[] {
         '在反弹关卡上叠加大批不挡路的圆盘。同一发球分别用“逐个扫描”和“空间哈希”运行，对比精确求交次数。',
       table: denseTable(),
       emitter: cloneEmitter(bankEmitter),
+    },
+    {
+      id: PORTAL_LOOP_LEVEL_ID,
+      name: '传送门循环',
+      version: 1,
+      tag: 'portal',
+      description:
+        '成对有向传送门：从门 A 正法向侧（下方）向上横穿开区间后，按 v′=(v·uA)uB−(v·nA)nB 从门 B 正面飞出，偏移 s 保持。循环途中有斜板与挡盘；达到单次穿门预算会报告“预算停止”，重复门状态则暂停。',
+      table: cloneTable(portalLoopTable),
+      emitter: cloneEmitter(portalLoopEmitter),
     },
   ]
 }
